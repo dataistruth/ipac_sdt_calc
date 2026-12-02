@@ -18,6 +18,8 @@ import time
 from Common_V2.core.helpers import table_prefix, read_table, log_section, log_timing
 from Common_V2.core.checkpoint import DELTA_CHECKPOINT_MODE, checkpoint
 
+from .ai_shared_views import lower_tier_run_ids
+
 logger = logging.getLogger(__name__)
 
 
@@ -114,11 +116,13 @@ def _build_zero_fa_only_ids(spark, cfg, reclass_unblocked_df, pfic_line_item_df)
     )
 
 
-def register_reclass_unblocked(spark: SparkSession, cfg: dict) -> DataFrame:
+def register_reclass_unblocked(spark: SparkSession, cfg: dict, register_view: bool = True) -> DataFrame:
     """Build #ReclassFootnoteAllocationData_UnblockedFootnote (the unblocked-PFIC
     allowlist) and register `_reclass_unblocked_{run_id}`. Idempotent — safe to call from
     phase 6 (so the Gate-1 PFIC→K-1 conversion can filter against it) and phase 7a.
     Single source of truth so the flowup pipeline and the conversion gates agree.
+    ``register_view=False`` only returns the frame: phase 6 runs concurrently with
+    build_pfic_flowup_pipeline, which owns the view.
     SQL: SP ~L2315-2324.
     """
     run_id = cfg["run_id"]
@@ -162,11 +166,15 @@ def register_reclass_unblocked(spark: SparkSession, cfg: dict) -> DataFrame:
             F.col("RFA.ParentEntityID"), F.col("RFA.TrackingKey"),
         ).distinct()
 
-    reclass_unblocked.createOrReplaceTempView(f"_reclass_unblocked_{run_id}")
+    if register_view:
+        reclass_unblocked.createOrReplaceTempView(f"_reclass_unblocked_{run_id}")
     return reclass_unblocked
 
 
-def _filter_reclass_to_unblocked(spark: SparkSession, cfg: dict, rfa_df: DataFrame, alias_name: str = "RFA"):
+def _filter_reclass_to_unblocked(
+    spark: SparkSession, cfg: dict, rfa_df: DataFrame, alias_name: str = "RFA",
+    unblocked_df: DataFrame = None,
+):
     """R2 (Round 5): restrict a ReclassFootnoteAllocationData frame to the unblocked
     allowlist — i.e. reproduce #ReclassFootnoteAllocationUnblockedData (SP L2350-2382):
     INNER JOIN #ReclassFootnoteAllocationData_UnblockedFootnote ON FootnoteID, TrackingKey,
@@ -174,10 +182,13 @@ def _filter_reclass_to_unblocked(spark: SparkSession, cfg: dict, rfa_df: DataFra
     The four PFIC→K-1 conversion gates read the blocked-filtered set, NOT raw _reclass_data.
     """
     run_id = cfg["run_id"]
-    try:
-        ub = spark.table(f"_reclass_unblocked_{run_id}")
-    except Exception:
-        ub = register_reclass_unblocked(spark, cfg)
+    if unblocked_df is not None:
+        ub = unblocked_df
+    else:
+        try:
+            ub = spark.table(f"_reclass_unblocked_{run_id}")
+        except Exception:
+            ub = register_reclass_unblocked(spark, cfg)
     ub = ub.select(
         F.col("FootnoteID").alias("_ub_FootnoteID"),
         F.col("TrackingKey").alias("_ub_TrackingKey"),
@@ -483,10 +494,7 @@ def build_pfic_flowup_pipeline(
     # Zero amount PFICs from prior flowup table (not already in current flowup)
     lower_tier_funds = spark.table(f"_lower_tier_funds_{run_id}")
 
-    _lt_run_ids = [
-        r["RunID"] for r in lower_tier_funds.select("RunID").distinct().collect()
-        if r["RunID"] is not None
-    ]
+    _lt_run_ids = lower_tier_run_ids(spark, cfg)
     pfic_flowup_tracking = read_table(spark, "PFICFootnoteFlowupWithTrackingKey", cfg).filter(
         F.col("RunID").isin(_lt_run_ids) if _lt_run_ids else F.lit(False)
     )

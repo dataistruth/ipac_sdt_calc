@@ -18,10 +18,14 @@ import time
 
 from Common_V2.core.helpers import table_prefix, read_table, log_section, log_timing
 from Common_V2.core.checkpoint import checkpoint
+from Common_V2.core.parallel_helpers import run_parallel
 from Common_V2.core.write_helpers import (
-    flush_collected_results as _flush_collected_results,
+    merge_save_values,
     run_isolated_tasks,
+    save_table_via_storer,
 )
+
+from .ai_shared_views import lower_tier_run_ids
 
 logger = logging.getLogger(__name__)
 
@@ -858,8 +862,7 @@ def write_form_flowups(spark: SparkSession, cfg: dict, k1_workflow_df: DataFrame
     fx_avg_rate_df = spark.table("_fx_avg_rate")
     lower_tier_df = spark.table(f"_lower_tier_funds_{run_id}")
 
-    _lt_run_ids = [r["RunID"] for r in lower_tier_df.select("RunID").distinct().collect()
-                   if r["RunID"] is not None]
+    _lt_run_ids = lower_tier_run_ids(spark, cfg)
     _lt_run_filter = F.col("RunID").isin(_lt_run_ids) if _lt_run_ids else F.lit(False)
 
     # ─── Form 926 Flowup ──────────────────────────────────────────────────
@@ -1649,16 +1652,50 @@ def flush_collected_results(
     activity,
     enabled_groups,
 ):
-    """Write AllocationInput first (replaceWhere RunID), then flow-up tables in parallel."""
-    return _flush_collected_results(
-        spark,
-        cfg,
-        client_id,
-        entity_id,
-        execution_id,
+    """Write AllocationInput (replaceWhere RunID) and the flow-up tables in one parallel pool.
+
+    The tables are distinct, so AllocationInput does not need to finish before
+    the GenericResultStorer writes start. Returns the merged storer JSON (or ``None``).
+    """
+    parquet_results = cfg.get("_parquet_results", {})
+    if not parquet_results:
+        return None
+
+    run_id = cfg["run_id"]
+    prefix = table_prefix(cfg)
+
+    def _write_allocation_input(df):
+        df.write.format("delta").mode("overwrite").option(
+            "replaceWhere", f"RunID = {run_id}"
+        ).saveAsTable(f"{prefix}.AllocationInput")
+        print("   [ok] AllocationInput (delta)")
+
+    tasks = []
+    for tbl_name, df in parquet_results.items():
+        if tbl_name == "AllocationInput":
+            tasks.append((tbl_name, lambda df=df: _write_allocation_input(df)))
+        else:
+            tasks.append((
+                tbl_name,
+                lambda tbl_name=tbl_name, df=df: save_table_via_storer(
+                    spark,
+                    cfg,
+                    tbl_name,
+                    df,
+                    client_id,
+                    entity_id,
+                    execution_id,
+                    coalesce_one=tbl_name in SMALL_TABLES,
+                ),
+            ))
+
+    print(f"[store] Writing {len(tasks)} tables in parallel")
+    save_values = run_parallel(
+        tasks,
         workers,
         activity,
+        "output_writes",
         enabled_groups,
-        replace_where_run_tables=("AllocationInput",),
-        small_tables=SMALL_TABLES,
     )
+    print(f"[done] Stored {len(tasks)} tables")
+    return merge_save_values(save_values)

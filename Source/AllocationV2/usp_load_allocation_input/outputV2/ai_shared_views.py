@@ -142,3 +142,14 @@ def register_shared_views(spark: SparkSession, cfg: dict) -> None:
     F.broadcast(_ltf_df).createOrReplaceTempView(f"_lower_tier_funds_{run_id}")
 
     log_timing("register_shared_views", t0)
+
+
+def lower_tier_run_ids(spark: SparkSession, cfg: dict) -> list:
+    """Distinct non-null lower-tier RunIDs, collected once per run and kept in cfg."""
+    if "_lt_run_ids" not in cfg:
+        lower_tier_df = spark.table(f"_lower_tier_funds_{cfg['run_id']}")
+        cfg["_lt_run_ids"] = [
+            r["RunID"] for r in lower_tier_df.select("RunID").distinct().collect()
+            if r["RunID"] is not None
+        ]
+    return cfg["_lt_run_ids"]

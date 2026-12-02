@@ -7,6 +7,7 @@ import time
 from contextlib import contextmanager
 
 from Common_V2.core.checkpoint import (
+    DELTA_CHECKPOINT_MODE,
     checkpoint as common_checkpoint,
     drop_checkpoints,
 )
@@ -18,6 +19,7 @@ from Common_V2.core.parallel_helpers import (
     run_parallel,
 )
 from Common_V2.core.helpers import log_section, log_timing
+from Common_V2.core.write_helpers import run_isolated_tasks
 
 from AllocationV2.usp_load_allocation_input.outputV2.ai_config_service import load_config
 from AllocationV2.usp_load_allocation_input.outputV2.ai_finalization_service import (
@@ -50,12 +52,16 @@ from AllocationV2.usp_load_allocation_input.outputV2.ai_pfic_service import (
     build_pfic_elections,
     build_pfic_snapshot,
 )
-from AllocationV2.usp_load_allocation_input.outputV2.ai_shared_views import register_shared_views
+from AllocationV2.usp_load_allocation_input.outputV2.ai_shared_views import lower_tier_run_ids, register_shared_views
 from AllocationV2.usp_load_allocation_input.outputV2.ai_validation_service import run_validations
 
 KNOWN_GROUPS = frozenset(
     {
+        "config_lookups",
+        "validations",
         "independent_input_builders",
+        "allocation_and_pfic_flowup",
+        "pfic_flowup_and_alert",
         "output_collect",
         "output_writes",
     }
@@ -168,11 +174,16 @@ def _timed(timings, step):
         )
 
 
-def _checkpoint(spark, df, name, cfg):
+def _checkpoint(spark, df, name, cfg, durable=False):
+    """``durable=True`` forces Delta: frames read until the final flush must
+    survive executor loss, which a localCheckpoint block does not."""
     from .plan_profiler import track_checkpoint_plan, track_checkpoint_result
 
     track_checkpoint_plan(name, df, cfg)
-    result = common_checkpoint(spark, df, name, cfg)
+    result = common_checkpoint(
+        spark, df, name, cfg,
+        checkpoint_mode=DELTA_CHECKPOINT_MODE if durable else None,
+    )
     track_checkpoint_result(name, result, cfg)
     return result
 
@@ -312,17 +323,23 @@ def run_load_allocation_input(
                     f"EntityID={cfg.get('entity_id')}"
                 )
                 return {"status": "FAIL", "reason": "run_status_fail"}
-            cfg = load_config(spark, cfg)
+            cfg = load_config(
+                spark, cfg, workers, parallel_activity, enabled_groups
+            )
             register_shared_views(spark, cfg)
 
         with _timed(timings, "S2 hierarchy and workflows"):
             build_entity_hierarchy(spark, cfg)
             lower_tier_df = build_lower_tier_funds(spark, cfg)
+            # Resolved before any fan-out so every cfg copy shares the list.
+            lower_tier_run_ids(spark, cfg)
             k1_workflow_df, at_risk_workflow_df = build_workflows(spark, cfg)
             del at_risk_workflow_df
 
         with _timed(timings, "S3 validations"):
-            should_continue = run_validations(spark, cfg, lower_tier_df)
+            should_continue = run_validations(
+                spark, cfg, lower_tier_df, workers, parallel_activity, enabled_groups
+            )
             if not should_continue:
                 return {"status": "FAIL", "reason": "validation_failed"}
             purge_output_tables(spark, cfg)
@@ -355,15 +372,14 @@ def run_load_allocation_input(
                 enabled_groups,
             )
 
-        with _timed(timings, "S6 unions and PFIC snapshot checkpoint"):
+        with _timed(timings, "S6 PFIC snapshot checkpoint"):
             pfic_snapshot_df = _checkpoint(
-                spark, pfic_snapshot_df, "pfic_snapshot", cfg
+                spark, pfic_snapshot_df, "pfic_snapshot", cfg, durable=True,
             )
+
+        def _build_allocation_input():
             allocation_input_df = form_df.unionByName(
                 k1_df, allowMissingColumns=True
-            )
-            allocation_input_df = _checkpoint(
-                spark, allocation_input_df, "alloc_form_k1", cfg
             )
             pfic_alloc_df = build_pfic_allocation_input(
                 spark, cfg, pfic_snapshot_df
@@ -375,26 +391,63 @@ def run_load_allocation_input(
             allocation_input_df = allocation_input_df.unionByName(
                 custom_fn_df, allowMissingColumns=True
             )
-            allocation_input_df = _checkpoint(
+            return _checkpoint(
                 spark, allocation_input_df, "alloc_input", cfg
             )
 
-        with _timed(timings, "S7 PFIC flowup"):
+        def _build_pfic_raw():
             pfic_flowup_df = build_pfic_flowup_pipeline(
                 spark, cfg, pfic_snapshot_df, lower_tier_df
             )
-            pfic_flowup_df = _checkpoint(
-                spark, pfic_flowup_df, "pfic_raw", cfg
+            return _checkpoint(
+                spark, pfic_flowup_df, "pfic_raw", cfg, durable=True,
             )
-            check_pfic_xml_override_alert(spark, cfg, pfic_flowup_df)
-            allocation_input_df, pfic_flowup_df = apply_pfic_election_deletes(
-                spark, cfg, allocation_input_df, pfic_flowup_df, lower_tier_df
+
+        # Both read only pfic_snapshot. build_pfic_flowup_pipeline owns the
+        # _reclass_unblocked view; the allocation side uses its own frame.
+        with _timed(timings, "S6-S7 allocation input and PFIC flowup"):
+            allocation_input_df, pfic_flowup_df = run_parallel(
+                [
+                    ("allocation_input", _build_allocation_input),
+                    ("pfic_raw", _build_pfic_raw),
+                ],
+                workers,
+                parallel_activity,
+                "allocation_and_pfic_flowup",
+                enabled_groups,
             )
-            pfic_flowup_df = apply_part_v_vii_flags(
-                spark, cfg, pfic_flowup_df
+
+        def _finish_pfic_flowup(
+            s, local_cfg, alloc_df=allocation_input_df, pfic_raw_df=pfic_flowup_df,
+        ):
+            alloc_df, flowup_df = apply_pfic_election_deletes(
+                s, local_cfg, alloc_df, pfic_raw_df, lower_tier_df
             )
-            pfic_flowup_df = _checkpoint(
-                spark, pfic_flowup_df, "pfic_flowup", cfg
+            flowup_df = apply_part_v_vii_flags(
+                s, local_cfg, flowup_df
+            )
+            flowup_df = _checkpoint(
+                s, flowup_df, "pfic_flowup", local_cfg, durable=True,
+            )
+            return alloc_df, flowup_df
+
+        with _timed(timings, "S7 PFIC flowup"):
+            (allocation_input_df, pfic_flowup_df), _ = run_isolated_tasks(
+                spark,
+                cfg,
+                [
+                    ("pfic_flowup", _finish_pfic_flowup),
+                    (
+                        "pfic_xml_override_alert",
+                        lambda s, c, pfic_raw_df=pfic_flowup_df: check_pfic_xml_override_alert(
+                            s, c, pfic_raw_df
+                        ),
+                    ),
+                ],
+                workers,
+                parallel_activity,
+                "pfic_flowup_and_alert",
+                enabled_groups,
             )
 
         with _timed(timings, "S8 filters and tags"):
@@ -408,14 +461,14 @@ def run_load_allocation_input(
                 spark, cfg, allocation_input_df
             )
             allocation_input_df = _checkpoint(
-                spark, allocation_input_df, "alloc_filtered", cfg
+                spark, allocation_input_df, "alloc_filtered", cfg, durable=True,
             )
             allocation_input_df = apply_tag_percentages(
                 spark, cfg, allocation_input_df
             )
             if cfg.get("investment_tag_workflow_id", 0) != 0:
                 allocation_input_df = _checkpoint(
-                    spark, allocation_input_df, "alloc_tagged", cfg
+                    spark, allocation_input_df, "alloc_tagged", cfg, durable=True,
                 )
 
         with _timed(timings, "S9 collect and store"):

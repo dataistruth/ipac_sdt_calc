@@ -15,11 +15,15 @@ import logging
 import time
 
 from Common_V2.core.helpers import table_prefix, read_table, log_section, log_timing
+from Common_V2.core.parallel_helpers import run_parallel
 
 logger = logging.getLogger(__name__)
 
 
-def run_validations(spark: SparkSession, cfg: dict, lower_tier_df: DataFrame) -> bool:
+def run_validations(
+    spark: SparkSession, cfg: dict, lower_tier_df: DataFrame,
+    workers: int = 1, activity: list = None, enabled_groups=None,
+) -> bool:
     """Run all validation checks. Returns True if SP should continue, False if FAIL.
 
     SQL lines: 1094-2210
@@ -50,43 +54,66 @@ def run_validations(spark: SparkSession, cfg: dict, lower_tier_df: DataFrame) ->
         log_timing("run_validations", t0)
         return False
 
-    # Check 2: Tax capital data timestamp warning
-    _check_tax_capital_warning(spark, cfg)
+    activity = [] if activity is None else activity
 
-    # Check 3: Extra partners in yearly vs entity
-    _check_extra_partners_warning(spark, cfg)
+    # Checks 2-4 run together. The GP check is the only abort, so checks 5-10
+    # (and the warnings they insert) run only after it passes, as in the SP.
+    def _check_gp_partner():
+        # Check 4: GP partner validation (SQL lines 1204-1230)
+        rounding_logic = cfg.get("rounding_logic")
+        if rounding_logic and rounding_logic.lower() == "plugged to gp":
+            gp_exists = not (
+                _entity_partner_rows(spark, cfg)
+                .filter(F.upper(F.coalesce(F.col("GPorLP"), F.lit(""))) == "G")
+                .isEmpty()
+            )
+            if not gp_exists:
+                msg = "GP Partner does not exist. Please select one of the Partner as GP."
+                _insert_run_error(spark, cfg, msg, "Error")
+                return False
+        return True
 
-    # Check 4: GP partner validation (SQL lines 1204-1230)
-    rounding_logic = cfg.get("rounding_logic")
-    if rounding_logic and rounding_logic.lower() == "plugged to gp":
-        gp_exists = not (
-            _entity_partner_rows(spark, cfg)
-            .filter(F.upper(F.coalesce(F.col("GPorLP"), F.lit(""))) == "G")
-            .isEmpty()
-        )
-        if not gp_exists:
-            msg = "GP Partner does not exist. Please select one of the Partner as GP."
-            _insert_run_error(spark, cfg, msg, "Error")
-            log_timing("run_validations", t0)
-            return False
+    _, _, gp_ok = run_parallel(
+        [
+            # Check 2: Tax capital data timestamp warning
+            ("tax_capital_warning", lambda: _check_tax_capital_warning(spark, cfg)),
+            # Check 3: Extra partners in yearly vs entity
+            ("extra_partners_warning", lambda: _check_extra_partners_warning(spark, cfg)),
+            ("gp_partner", _check_gp_partner),
+        ],
+        workers,
+        activity,
+        "validations",
+        enabled_groups,
+    )
+    if not gp_ok:
+        log_timing("run_validations", t0)
+        return False
 
-    # Check 5: Lower tier fund partner link warnings
-    _check_lower_tier_partner_warnings(spark, cfg, lower_tier_df)
-
-    # Check 6: Multiple partner flow-up warnings
-    _check_multiple_partner_flowup(spark, cfg, lower_tier_df)
-
-    # Check 7: PCAP vs Financial/Cost partner mismatch
-    _check_pcap_financial_mismatch(spark, cfg)
-
-    # Check 8: Financial feed partner not in entity
-    _check_financial_partner_not_in_entity(spark, cfg)
-
-    # Check 9: Multiple upper-tier flow-up warnings
-    _check_multiple_upper_tier_flowup(spark, cfg)
-
-    # Check 10: Entity relationship unlinked partners
-    _check_entity_relationship_unlinked(spark, cfg)
+    run_parallel(
+        [
+            # Check 5: Lower tier fund partner link warnings
+            ("lower_tier_partner_warnings",
+             lambda: _check_lower_tier_partner_warnings(spark, cfg, lower_tier_df)),
+            # Check 6: Multiple partner flow-up warnings
+            ("multiple_partner_flowup",
+             lambda: _check_multiple_partner_flowup(spark, cfg, lower_tier_df)),
+            # Check 7: PCAP vs Financial/Cost partner mismatch
+            ("pcap_financial_mismatch", lambda: _check_pcap_financial_mismatch(spark, cfg)),
+            # Check 8: Financial feed partner not in entity
+            ("financial_partner_not_in_entity",
+             lambda: _check_financial_partner_not_in_entity(spark, cfg)),
+            # Check 9: Multiple upper-tier flow-up warnings
+            ("multiple_upper_tier_flowup", lambda: _check_multiple_upper_tier_flowup(spark, cfg)),
+            # Check 10: Entity relationship unlinked partners
+            ("entity_relationship_unlinked",
+             lambda: _check_entity_relationship_unlinked(spark, cfg)),
+        ],
+        workers,
+        activity,
+        "validations",
+        enabled_groups,
+    )
 
     log_timing("run_validations", t0)
     return True

@@ -11,6 +11,7 @@ import logging
 import time
 
 from Common_V2.core.helpers import table_prefix, read_table, ns, ns0, log_section, log_timing
+from Common_V2.core.parallel_helpers import run_parallel
 
 logger = logging.getLogger(__name__)
 
@@ -188,10 +189,12 @@ def _get_approved_workflow_phase(
 
 def _batch_udf_results(
     spark: SparkSession, cfg: dict, udf_state: dict, entity_id: int,
-) -> None:
+    workers: int = 1, activity: list = None, enabled_groups=None, extra_tasks=(),
+) -> list:
     """Compute partner_transaction_id, tax_capital_data_transaction_id,
     lookthrough_reclass_workflow_id, financial_workflow_id, pcap_workflow_id
-    in batched actions.
+    in batched actions. ``extra_tasks`` run in the same pool; their results
+    are returned in order.
     """
     client_id = cfg["client_id"]
     tax_period_id = cfg["tax_period_id"]
@@ -309,23 +312,36 @@ def _batch_udf_results(
             )).alias("pcap_wf"),
         )
     )
-    # Execute both as one collect (saves ~9s)
-    tl_row = result_df.first()
-    wf_row = wf_result_df.first()
-    wf_dfw_row = wf_dfw_result_df.first()
+    # The three aggregates and any caller lookups are independent actions.
+    tl_row, wf_row, wf_dfw_row, *extra_results = run_parallel(
+        [
+            ("udf_transaction_ids", result_df.first),
+            ("udf_reclass_workflow", wf_result_df.first),
+            ("udf_feed_workflows", wf_dfw_result_df.first),
+            *extra_tasks,
+        ],
+        workers,
+        [] if activity is None else activity,
+        "config_lookups",
+        enabled_groups,
+    )
 
     cfg["partner_transaction_id"] = tl_row["partner_tid"] if tl_row and tl_row["partner_tid"] is not None else 0
     cfg["tax_capital_data_transaction_id"] = tl_row["tc_tid"] if tl_row and tl_row["tc_tid"] is not None else 0
     cfg["lookthrough_reclass_workflow_id"] = wf_row["reclass_wf"] if wf_row and wf_row["reclass_wf"] is not None else 0
     cfg["_financial_workflow_id"] = wf_dfw_row["financial_wf"] if wf_dfw_row and wf_dfw_row["financial_wf"] is not None else 0
     cfg["_pcap_workflow_id"] = wf_dfw_row["pcap_wf"] if wf_dfw_row and wf_dfw_row["pcap_wf"] is not None else 0
+    return extra_results
 
 
 # ---------------------------------------------------------------------------
 # Main config loader
 # ---------------------------------------------------------------------------
 
-def load_config(spark: SparkSession, cfg: dict) -> dict:
+def load_config(
+    spark: SparkSession, cfg: dict,
+    workers: int = 1, activity: list = None, enabled_groups=None,
+) -> dict:
     """Resolve SP-specific config on top of the Common_V2 cfg taxonomy.
 
     THIN-ALIAS pattern (mirrors usp_sm_apply_investment_level_rounding's
@@ -360,6 +376,7 @@ def load_config(spark: SparkSession, cfg: dict) -> dict:
     """
     log_section("load_config")
     t0 = time.time()
+    activity = [] if activity is None else activity
 
     entity_id = cfg["entity_id"]
     client_id = cfg["client_id"]
@@ -421,56 +438,55 @@ def load_config(spark: SparkSession, cfg: dict) -> dict:
     # SP-specific resolution (NOT covered by the taxonomy)
     # ─────────────────────────────────────────────────────────────────────────
 
+    # The SP-specific lookups below are independent reads; they run in one
+    # bounded pool and each returns the cfg keys it resolves.
+    lookups = []
+
     # ENU_ForeignCorptypeofPFIC 1293-eligibility descriptions.
     if cfg.get("is_1293_eligible_deemed_desc") is None:
-        pfic_type_rows = (
-            read_table(spark, "ENU_ForeignCorptypeofPFIC", cfg)
-            .filter(F.lower(F.col("TypeOfPFICName")).isin(
-                "deemed sale election + section 1293 qef (unpedigreed)",
-                "section 1293 qef (pedigreed)"
-            ))
-            .select(F.lower(F.col("TypeOfPFICName")).alias("key"), F.col("TypeOfPFICLookUp").alias("val"))
-            .collect()
-        )
-        pfic_type_map = {r["key"]: r["val"] for r in pfic_type_rows}
-        cfg["is_1293_eligible_deemed_desc"] = pfic_type_map.get(
-            "deemed sale election + section 1293 qef (unpedigreed)"
-        )
-        cfg["is_1293_eligible_no_deemed_desc"] = pfic_type_map.get(
-            "section 1293 qef (pedigreed)"
-        )
+        def _pfic_type_lookup():
+            pfic_type_rows = (
+                read_table(spark, "ENU_ForeignCorptypeofPFIC", cfg)
+                .filter(F.lower(F.col("TypeOfPFICName")).isin(
+                    "deemed sale election + section 1293 qef (unpedigreed)",
+                    "section 1293 qef (pedigreed)"
+                ))
+                .select(F.lower(F.col("TypeOfPFICName")).alias("key"), F.col("TypeOfPFICLookUp").alias("val"))
+                .collect()
+            )
+            pfic_type_map = {r["key"]: r["val"] for r in pfic_type_rows}
+            return {
+                "is_1293_eligible_deemed_desc": pfic_type_map.get(
+                    "deemed sale election + section 1293 qef (unpedigreed)"
+                ),
+                "is_1293_eligible_no_deemed_desc": pfic_type_map.get(
+                    "section 1293 qef (pedigreed)"
+                ),
+            }
+        lookups.append(("pfic_type", _pfic_type_lookup))
 
     # Form926LineItem pre/post-transfer ownership line IDs (taxonomy only has
     # form926_quarter_line_id = transferdate).
     if cfg.get("line_9a_before_line_id") is None:
-        f926_rows = (
-            read_table(spark, "Form926LineItem", cfg)
-            .filter(
-                (F.col("ClientID") == client_id) &
-                (F.col("TaxPeriodID") == tax_period_id) &
-                F.lower(F.col("ShortName")).isin("pretransferownership", "posttransferownership")
+        def _f926_lookup():
+            f926_rows = (
+                read_table(spark, "Form926LineItem", cfg)
+                .filter(
+                    (F.col("ClientID") == client_id) &
+                    (F.col("TaxPeriodID") == tax_period_id) &
+                    F.lower(F.col("ShortName")).isin("pretransferownership", "posttransferownership")
+                )
+                .select(F.lower(F.col("ShortName")).alias("key"), F.col("LineID").cast("int").alias("val"))
+                .collect()
             )
-            .select(F.lower(F.col("ShortName")).alias("key"), F.col("LineID").cast("int").alias("val"))
-            .collect()
-        )
-        f926_map = {r["key"]: r["val"] for r in f926_rows}
-        cfg["line_9a_before_line_id"] = f926_map.get("pretransferownership", 0)
-        cfg["line_9a_after_line_id"] = f926_map.get("posttransferownership", 0)
+            f926_map = {r["key"]: r["val"] for r in f926_rows}
+            return {
+                "line_9a_before_line_id": f926_map.get("pretransferownership", 0),
+                "line_9a_after_line_id": f926_map.get("posttransferownership", 0),
+            }
+        lookups.append(("form926_lines", _f926_lookup))
 
     # datafeed_financial / datafeed_pcap event IDs (not in taxonomy _EVENT_NAMES).
-    if cfg.get("financial_event_type_id") is None or cfg.get("pcap_event_type_id") is None:
-        df_event_rows = (
-            read_table(spark, "ENU_Event", cfg)
-            .filter(F.lower(F.col("EventName")).isin("datafeed_financial", "datafeed_pcap"))
-            .select(F.lower(F.col("EventName")).alias("key"), F.col("EventTypeID").cast("int").alias("val"))
-            .collect()
-        )
-        df_event_map = {r["key"]: r["val"] for r in df_event_rows}
-        if cfg.get("financial_event_type_id") is None:
-            cfg["financial_event_type_id"] = df_event_map.get("datafeed_financial")
-        if cfg.get("pcap_event_type_id") is None:
-            cfg["pcap_event_type_id"] = df_event_map.get("datafeed_pcap")
-
     # --- N5: tax-capital DATA event type (K1ATaxCapitalDataReceived) ---
     # SP L383 sets @TaxCapitalDataEventTypeID = ENU_Event WHERE EventName =
     # 'K1ATaxCapitalDataReceived', and L536 uses it to resolve @TaxCapitalDataTransactionID
@@ -479,142 +495,191 @@ def load_config(spark: SparkSession, cfg: dict) -> dict:
     # error-status branch. The taxonomy alias `_tax_capital_event_type_id` carries
     # Import_TaxCapital; keep that for the strict-status path but resolve the DATA event
     # separately for tc_tid.
-    if cfg.get("_tax_capital_data_event_type_id") is None:
-        tcd_row = (
-            read_table(spark, "ENU_Event", cfg)
-            .filter(F.lower(F.col("EventName")) == "k1ataxcapitaldatareceived")
-            .select(F.col("EventTypeID").cast("int").alias("val"))
-            .first()
-        )
-        cfg["_tax_capital_data_event_type_id"] = tcd_row["val"] if tcd_row else None
+    # Both ENU_Event lookups share one read.
+    need_feed_events = cfg.get("financial_event_type_id") is None or cfg.get("pcap_event_type_id") is None
+    need_tcd_event = cfg.get("_tax_capital_data_event_type_id") is None
+    if need_feed_events or need_tcd_event:
+        def _event_lookup():
+            event_names = []
+            if need_feed_events:
+                event_names += ["datafeed_financial", "datafeed_pcap"]
+            if need_tcd_event:
+                event_names.append("k1ataxcapitaldatareceived")
+            event_rows = (
+                read_table(spark, "ENU_Event", cfg)
+                .filter(F.lower(F.col("EventName")).isin(*event_names))
+                .select(F.lower(F.col("EventName")).alias("key"), F.col("EventTypeID").cast("int").alias("val"))
+                .collect()
+            )
+            event_map = {}
+            for r in event_rows:
+                event_map.setdefault(r["key"], r["val"])
+            out = {}
+            if need_feed_events:
+                if cfg.get("financial_event_type_id") is None:
+                    out["financial_event_type_id"] = event_map.get("datafeed_financial")
+                if cfg.get("pcap_event_type_id") is None:
+                    out["pcap_event_type_id"] = event_map.get("datafeed_pcap")
+            if need_tcd_event:
+                out["_tax_capital_data_event_type_id"] = event_map.get("k1ataxcapitaldatareceived")
+            return out
+        lookups.append(("enu_event", _event_lookup))
 
     # --- Phase ID + pre-fetched UDF state (always needed for inlined UDFs) ---
-    udf_state = _prefetch_udf_state(spark, cfg)
+    lookups.append(("udf_state", lambda: _prefetch_udf_state(spark, cfg)))
+
+    # GlobalMenu flags absent from the taxonomy _MENU_FLAGS set.
+    if cfg.get("store_qef_for_allocation") is None:
+        def _global_menu_lookup():
+            gm_df = read_table(spark, "GlobalMenu", cfg)
+            enu_gm_df = read_table(spark, "ENU_GlobalMenuGroup", cfg)
+            gm_rows = (
+                gm_df.alias("GM")
+                .join(enu_gm_df.alias("EG"), F.col("EG.GlobalMenuGroupID") == F.col("GM.GlobalMenuGroupID"), "inner")
+                .filter(
+                    (F.col("GM.ClientID") == client_id) &
+                    (F.col("GM.TaxPeriodID") == tax_period_id) &
+                    F.lower(F.col("EG.GroupName")).isin(
+                        "other configuration", "foreign corporations report"
+                    )
+                )
+                .select(F.col("GM.MenuName"), F.col("GM.State"))
+                .collect()
+            )
+            gm_map = {r["MenuName"]: r["State"] for r in gm_rows}
+            return {
+                "store_qef_for_allocation": gm_map.get("Store allocation detail for QEF Foreign Corporations"),
+                "flow_zero_pfics": gm_map.get("Tier up Foreign Corporations with Zero Income"),
+                "part_vii_indicator": 1 if gm_map.get("Display 1291 - no excess distribution - Part VII") == "C" else 0,
+                "is_foreign_blocker_footnotes_flowup_checked": (
+                    gm_map.get("Stop Non-Foreign Corp FN Flow Up at Foreign Blocker", "U") == "C"
+                ),
+                "is_master_feed_override": gm_map.get("Run ProRata with Master Feed Alloc", "U") == "C",
+            }
+        lookups.append(("global_menu", _global_menu_lookup))
+
+    def _pfic_line_lookup():
+        pfic_line_rows = (
+            read_table(spark, "PFICFootnoteLineItem", cfg)
+            .filter(
+                (F.col("ClientID") == client_id) &
+                (F.col("TaxPeriodID") == tax_period_id) &
+                F.lower(F.col("ShortName")).isin(
+                    "pficownership", "pficstatus", "ispart_5", "ispart_7",
+                    "ownershippercentage", "numberofsharesbeginningofyear",
+                    "numberofsharesendofyear", "part_5_g", "cfcpartnershipownership",
+                )
+            )
+            .select(F.lower(F.col("ShortName")).alias("short_name"), F.col("LineID"))
+            .collect()
+        )
+        pfic_line_map = {r["short_name"]: r["LineID"] for r in pfic_line_rows}
+        return {
+            "pfic_ownership_line_id": pfic_line_map.get("pficownership"),
+            "pfic_pstatus_line_id": pfic_line_map.get("pficstatus"),
+            "pfic_is_part_5_line_id": pfic_line_map.get("ispart_5"),
+            "pfic_is_part_7_line_id": pfic_line_map.get("ispart_7"),
+            "pfic_percent_line_ids": [
+                v for k, v in pfic_line_map.items()
+                if k in ("ownershippercentage", "numberofsharesbeginningofyear",
+                         "numberofsharesendofyear", "part_5_g", "cfcpartnershipownership")
+                and v is not None
+            ],
+        }
+    lookups.append(("pfic_lines", _pfic_line_lookup))
+
+    # --- AllocationType + Entity composite flags ---
+    if cfg.get("allocation_type") is None:
+        def _entity_flags_lookup():
+            entity_df = read_table(spark, "Entity", cfg)
+            alloc_logic_df = read_table(spark, "ENU_AllocationLogic", cfg)
+            tax_class_df = read_table(spark, "ENU_TaxClass", cfg)
+            combo_row = (
+                entity_df.alias("E")
+                .join(alloc_logic_df.alias("AL"), F.col("AL.AllocationTypeID") == F.col("E.AllocationTypeID"), "left")
+                .join(tax_class_df.alias("TC"), F.col("TC.TaxClassID") == F.col("E.TaxClassID"), "left")
+                .filter(F.col("E.EntityID") == entity_id)
+                .select(
+                    F.col("AL.AllocationTypeName"),
+                    F.col("E.DisplayName"),
+                    F.when(
+                        (F.coalesce(F.col("E.IsPFIC"), F.lit(False)) == True) |
+                        (F.coalesce(F.col("E.IsDomesticBlocker"), F.lit(False)) == True) |
+                        (F.coalesce(F.col("E.IsCFC"), F.lit(False)) == True) |
+                        (F.coalesce(F.col("E.IsQualifiedForeignCorporation"), F.lit(False)) == True),
+                        F.lit(True)
+                    ).otherwise(F.lit(False)).alias("IsBlockerEntity"),
+                    F.when(
+                        ((F.coalesce(F.col("E.IsPFIC"), F.lit(False)) == True) |
+                         (F.coalesce(F.col("E.IsCFC"), F.lit(False)) == True) |
+                         (F.coalesce(F.col("E.IsQualifiedForeignCorporation"), F.lit(False)) == True)) &
+                        ((F.coalesce(F.col("E.IsForeign"), F.lit(False)) == True) |
+                         ((F.lower(F.coalesce(F.col("TC.TaxClassName"), F.lit(""))) == "disregarded entity") &
+                          (F.coalesce(F.col("E.IsForeign"), F.lit(False)) == False))),
+                        F.lit(True)
+                    ).otherwise(F.lit(False)).alias("IsPficCfcQfc"),
+                    F.coalesce(F.col("E.IsPFIC"), F.lit(False)).alias("IsPFIC"),
+                    F.when(
+                        (F.coalesce(F.col("E.IsCFC"), F.lit(False)) == True) |
+                        (F.coalesce(F.col("E.IsQualifiedForeignCorporation"), F.lit(False)) == True),
+                        F.lit(True)
+                    ).otherwise(F.lit(False)).alias("IsCfcOrQfc"),
+                )
+                .first()
+            )
+            return {
+                "allocation_type": combo_row["AllocationTypeName"] if combo_row else None,
+                "entity_display_name": combo_row["DisplayName"] if combo_row else "",
+                "is_blocker_entity": combo_row["IsBlockerEntity"] if combo_row else False,
+                "is_pfic_cfc_qfc_entity": combo_row["IsPficCfcQfc"] if combo_row else False,
+                "is_pfic": combo_row["IsPFIC"] if combo_row else False,
+                "is_cfc_or_qfc": combo_row["IsCfcOrQfc"] if combo_row else False,
+            }
+        lookups.append(("entity_flags", _entity_flags_lookup))
+
+    resolved = dict(zip(
+        [name for name, _ in lookups],
+        run_parallel(lookups, workers, activity, "config_lookups", enabled_groups),
+    ))
+    udf_state = resolved.pop("udf_state")
     cfg.setdefault("phase_id", udf_state["phase_id"])
     cfg.setdefault("is_foreign_entity", udf_state["is_foreign_entity"])
     cfg["_udf_state"] = udf_state  # Store for standalone UDF functions
+    for name, _ in lookups:
+        cfg.update(resolved.get(name) or {})
 
     # --- AllocationRun SidePocket/SPA workflow IDs (not in _AR_COLUMN_MAP) ---
+    # Needs phase_id, so it joins the UDF batch below.
+    extra_tasks = []
     if cfg.get("sp_workflow_id") is None:
-        sp_run_row = (
-            read_table(spark, "AllocationRun", cfg)
-            .filter(
-                (F.col("RunID") == run_id) &
-                (F.col("ClientID") == client_id) &
-                (F.col("TaxPeriodID") == tax_period_id) &
-                (F.col("PhaseID") == cfg["phase_id"])
+        def _side_pocket_lookup():
+            sp_run_row = (
+                read_table(spark, "AllocationRun", cfg)
+                .filter(
+                    (F.col("RunID") == run_id) &
+                    (F.col("ClientID") == client_id) &
+                    (F.col("TaxPeriodID") == tax_period_id) &
+                    (F.col("PhaseID") == cfg["phase_id"])
+                )
+                .select("SidePocketWorkflowID", "SPAWorkflowID")
+                .first()
             )
-            .select("SidePocketWorkflowID", "SPAWorkflowID")
-            .first()
-        )
-        cfg["sp_workflow_id"] = sp_run_row["SidePocketWorkflowID"] if sp_run_row else None
-        cfg["spa_workflow_id"] = sp_run_row["SPAWorkflowID"] if sp_run_row else None
+            return {
+                "sp_workflow_id": sp_run_row["SidePocketWorkflowID"] if sp_run_row else None,
+                "spa_workflow_id": sp_run_row["SPAWorkflowID"] if sp_run_row else None,
+            }
+        extra_tasks.append(("side_pocket", _side_pocket_lookup))
 
     # run_status / run_type come from the taxonomy AllocationRun read. If the
     # taxonomy could not resolve them (no row), it sets run_status="FAIL"; the
     # entry point aborts on that, so no fallback read is needed here.
 
-    _batch_udf_results(spark, cfg, udf_state, entity_id)
-
-    # GlobalMenu flags absent from the taxonomy _MENU_FLAGS set.
-    if cfg.get("store_qef_for_allocation") is None:
-        gm_df = read_table(spark, "GlobalMenu", cfg)
-        enu_gm_df = read_table(spark, "ENU_GlobalMenuGroup", cfg)
-        gm_rows = (
-            gm_df.alias("GM")
-            .join(enu_gm_df.alias("EG"), F.col("EG.GlobalMenuGroupID") == F.col("GM.GlobalMenuGroupID"), "inner")
-            .filter(
-                (F.col("GM.ClientID") == client_id) &
-                (F.col("GM.TaxPeriodID") == tax_period_id) &
-                F.lower(F.col("EG.GroupName")).isin(
-                    "other configuration", "foreign corporations report"
-                )
-            )
-            .select(F.col("GM.MenuName"), F.col("GM.State"))
-            .collect()
-        )
-        gm_map = {r["MenuName"]: r["State"] for r in gm_rows}
-
-        cfg["store_qef_for_allocation"] = gm_map.get("Store allocation detail for QEF Foreign Corporations")
-        cfg["flow_zero_pfics"] = gm_map.get("Tier up Foreign Corporations with Zero Income")
-        cfg["part_vii_indicator"] = 1 if gm_map.get("Display 1291 - no excess distribution - Part VII") == "C" else 0
-        cfg["is_foreign_blocker_footnotes_flowup_checked"] = (
-            gm_map.get("Stop Non-Foreign Corp FN Flow Up at Foreign Blocker", "U") == "C"
-        )
-        cfg["is_master_feed_override"] = gm_map.get("Run ProRata with Master Feed Alloc", "U") == "C"
-
-    pfic_line_rows = (
-        read_table(spark, "PFICFootnoteLineItem", cfg)
-        .filter(
-            (F.col("ClientID") == client_id) &
-            (F.col("TaxPeriodID") == tax_period_id) &
-            F.lower(F.col("ShortName")).isin(
-                "pficownership", "pficstatus", "ispart_5", "ispart_7",
-                "ownershippercentage", "numberofsharesbeginningofyear",
-                "numberofsharesendofyear", "part_5_g", "cfcpartnershipownership",
-            )
-        )
-        .select(F.lower(F.col("ShortName")).alias("short_name"), F.col("LineID"))
-        .collect()
-    )
-    pfic_line_map = {r["short_name"]: r["LineID"] for r in pfic_line_rows}
-
-    cfg["pfic_ownership_line_id"] = pfic_line_map.get("pficownership")
-    cfg["pfic_pstatus_line_id"] = pfic_line_map.get("pficstatus")
-    cfg["pfic_is_part_5_line_id"] = pfic_line_map.get("ispart_5")
-    cfg["pfic_is_part_7_line_id"] = pfic_line_map.get("ispart_7")
-    cfg["pfic_percent_line_ids"] = [
-        v for k, v in pfic_line_map.items()
-        if k in ("ownershippercentage", "numberofsharesbeginningofyear",
-                 "numberofsharesendofyear", "part_5_g", "cfcpartnershipownership")
-        and v is not None
-    ]
-
-    # --- AllocationType + Entity composite flags ---
-    if cfg.get("allocation_type") is None:
-        entity_df = read_table(spark, "Entity", cfg)
-        alloc_logic_df = read_table(spark, "ENU_AllocationLogic", cfg)
-        tax_class_df = read_table(spark, "ENU_TaxClass", cfg)
-        combo_row = (
-            entity_df.alias("E")
-            .join(alloc_logic_df.alias("AL"), F.col("AL.AllocationTypeID") == F.col("E.AllocationTypeID"), "left")
-            .join(tax_class_df.alias("TC"), F.col("TC.TaxClassID") == F.col("E.TaxClassID"), "left")
-            .filter(F.col("E.EntityID") == entity_id)
-            .select(
-                F.col("AL.AllocationTypeName"),
-                F.col("E.DisplayName"),
-                F.when(
-                    (F.coalesce(F.col("E.IsPFIC"), F.lit(False)) == True) |
-                    (F.coalesce(F.col("E.IsDomesticBlocker"), F.lit(False)) == True) |
-                    (F.coalesce(F.col("E.IsCFC"), F.lit(False)) == True) |
-                    (F.coalesce(F.col("E.IsQualifiedForeignCorporation"), F.lit(False)) == True),
-                    F.lit(True)
-                ).otherwise(F.lit(False)).alias("IsBlockerEntity"),
-                F.when(
-                    ((F.coalesce(F.col("E.IsPFIC"), F.lit(False)) == True) |
-                     (F.coalesce(F.col("E.IsCFC"), F.lit(False)) == True) |
-                     (F.coalesce(F.col("E.IsQualifiedForeignCorporation"), F.lit(False)) == True)) &
-                    ((F.coalesce(F.col("E.IsForeign"), F.lit(False)) == True) |
-                     ((F.lower(F.coalesce(F.col("TC.TaxClassName"), F.lit(""))) == "disregarded entity") &
-                      (F.coalesce(F.col("E.IsForeign"), F.lit(False)) == False))),
-                    F.lit(True)
-                ).otherwise(F.lit(False)).alias("IsPficCfcQfc"),
-                F.coalesce(F.col("E.IsPFIC"), F.lit(False)).alias("IsPFIC"),
-                F.when(
-                    (F.coalesce(F.col("E.IsCFC"), F.lit(False)) == True) |
-                    (F.coalesce(F.col("E.IsQualifiedForeignCorporation"), F.lit(False)) == True),
-                    F.lit(True)
-                ).otherwise(F.lit(False)).alias("IsCfcOrQfc"),
-            )
-            .first()
-        )
-
-        cfg["allocation_type"] = combo_row["AllocationTypeName"] if combo_row else None
-        cfg["entity_display_name"] = combo_row["DisplayName"] if combo_row else ""
-        cfg["is_blocker_entity"] = combo_row["IsBlockerEntity"] if combo_row else False
-        cfg["is_pfic_cfc_qfc_entity"] = combo_row["IsPficCfcQfc"] if combo_row else False
-        cfg["is_pfic"] = combo_row["IsPFIC"] if combo_row else False
-        cfg["is_cfc_or_qfc"] = combo_row["IsCfcOrQfc"] if combo_row else False
+    for extra in _batch_udf_results(
+        spark, cfg, udf_state, entity_id,
+        workers=workers, activity=activity, enabled_groups=enabled_groups,
+        extra_tasks=extra_tasks,
+    ):
+        cfg.update(extra or {})
 
     cfg.setdefault("investment_tag_workflow_id", 0)
     if cfg.get("allocation_type") and cfg["allocation_type"].lower() == "pe book allocation":

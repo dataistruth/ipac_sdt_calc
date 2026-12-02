@@ -1123,3 +1123,7 @@
 /.lb_tmp/optimize-spark-sp-modes.docx.png
 /.lb_tmp/preview.pdf
 /.lb_tmp/test_cpbt_parity.py
+/checkpointing_recommendation_for_pyspark_SP_performance_and_stability.docx
+/checkpointing_recommendation_for_pyspark_SP_performance_and_stability.pdf
+/parquet_duplicate_rows_from_delta_readback_and_overwrite_fix.docx
+/parquet_duplicate_rows_from_delta_readback_and_overwrite_fix.pdf
