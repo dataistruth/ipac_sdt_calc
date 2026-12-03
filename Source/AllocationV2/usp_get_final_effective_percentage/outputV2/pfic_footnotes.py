@@ -624,7 +624,12 @@ def build_footnote_input_lines(
     def _after_delete(df, pass_no):
         # Each delete reads alloc_input twice (subtract of a self-join), so
         # without a break the plan doubles per pass: 63 scans by Pass 6.
-        if checkpoint_fn is None or not cfg.get("_output_v3_footnote_delete_breaks", False):
+        # Breaking after deletes 2 and 4 caps it at 9 scans with 2 checkpoints.
+        if (
+            checkpoint_fn is None
+            or pass_no not in (2, 4)
+            or not cfg.get("_output_v3_footnote_delete_breaks", False)
+        ):
             return df
         return checkpoint_fn(spark, df, f"fn_alloc_p{pass_no}_m{cfg.get('mode', 0)}", cfg)
 
