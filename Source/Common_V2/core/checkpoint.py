@@ -15,6 +15,7 @@ from pyspark.sql import SparkSession, DataFrame
 from Common_V2.core.helpers import table_prefix
 from concurrent.futures import ThreadPoolExecutor
 import logging
+import re
 import time
 import os
 import uuid
@@ -129,3 +130,48 @@ def drop_checkpoints(spark: SparkSession, cfg: dict) -> None:
     with ThreadPoolExecutor(max_workers=min(32, len(tables))) as pool:
         list(pool.map(_drop, tables))
     cfg["_checkpoint_tables"] = []
+
+
+def drop_run_checkpoints(spark: SparkSession, catalog: str, schema: str, run_id) -> int:
+    """Job-level safety-net sweep: drop any orphaned checkpoint tables for one run_id.
+
+    Returns the number of tables dropped.
+    """
+    catalog = (catalog or "").strip()
+    schema = (schema or "").strip()
+    try:
+        run_id_int = int(run_id)
+    except (TypeError, ValueError):
+        return 0
+    if not catalog or not schema:
+        return 0
+
+    pattern = re.compile(rf"^_tmp_.+_{run_id_int}_[0-9a-f]{{8}}$")
+
+    try:
+        rows = spark.sql(f"SHOW TABLES IN {catalog}.{schema} LIKE '*_tmp_*'").collect()
+    except Exception as exc:
+        logger.warning(f"[CHECKPOINT] Run-level sweep: could not list tables in {catalog}.{schema}: {exc}")
+        return 0
+
+    matches = [r["tableName"] for r in rows if pattern.match(r["tableName"])]
+    if not matches:
+        return 0
+
+    def _drop(table_name):
+        fqn = f"{catalog}.{schema}.{table_name}"
+        try:
+            spark.sql(f"DROP TABLE IF EXISTS {fqn}")
+            logger.debug(f"[CHECKPOINT] Run-level sweep dropped: {fqn}")
+        except Exception as exc:
+            logger.warning(f"[CHECKPOINT] Run-level sweep failed to drop {fqn}: {exc}")
+
+    # max 4 worker threads for dropping tables concurrently
+    with ThreadPoolExecutor(max_workers=min(4, len(matches))) as pool:
+        list(pool.map(_drop, matches))
+
+    logger.info(
+        f"[CHECKPOINT] Run-level sweep dropped {len(matches)} table(s) "
+        f"for run_id={run_id_int} in {catalog}.{schema}"
+    )
+    return len(matches)

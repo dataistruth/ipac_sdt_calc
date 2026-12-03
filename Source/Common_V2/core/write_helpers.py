@@ -136,11 +136,13 @@ def flush_collected_results(
     replace_where_run_tables=(),
     small_tables=frozenset(),
     label="output_writes",
+    delta_only_tables=(),
 ):
     """Write ``cfg["_parquet_results"]``.
 
     Tables in ``replace_where_run_tables`` are written first, sequentially, as
-    Delta ``replaceWhere RunID = <run_id>``. The rest go through
+    Delta ``replaceWhere RunID = <run_id>``. Tables in ``delta_only_tables`` are
+    then stored to Delta only (never exported to SQL). The rest go through
     GenericResultStorer in parallel; ``small_tables`` are coalesced to one file.
     Returns the merged storer JSON (or ``None``).
     """
@@ -159,10 +161,20 @@ def flush_collected_results(
         ).saveAsTable(f"{prefix}.{tbl_name}")
         print(f"   [ok] {tbl_name} (delta)")
 
+    delta_only = {
+        tbl_name: align_to_table(spark, isolated_cfg(cfg), parquet_results[tbl_name], tbl_name)
+        for tbl_name in delta_only_tables
+        if tbl_name in parquet_results
+    }
+    if delta_only:
+        GenericResultStorer(spark, None).store_output_to_delta_lake(
+            delta_only, cfg.get("catalog", ""), cfg.get("schema", ""), run_id
+        )
+
     items = [
         (tbl_name, df)
         for tbl_name, df in parquet_results.items()
-        if tbl_name not in replace_where_run_tables
+        if tbl_name not in replace_where_run_tables and tbl_name not in delta_only
     ]
     if not items:
         return None
