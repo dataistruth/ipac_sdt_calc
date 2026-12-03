@@ -331,9 +331,6 @@ def build_cost_percentage_snapshot_modes123(spark: SparkSession, cfg: dict) -> D
         )
     )
 
-    if result.isEmpty():
-        logger.warning("build_cost_percentage_snapshot_modes123 produced 0 rows")
-
     _log_timing("build_cost_percentage_snapshot_modes123", t0)
     return result
 
@@ -1111,9 +1108,6 @@ def build_cost_percentage_snapshot_mode4(spark: SparkSession, cfg: dict) -> Data
             F.col("CP.GPPartnerReceivingCarry"),
         )
     )
-
-    if result.isEmpty():
-        logger.warning("build_cost_percentage_snapshot_mode4 produced 0 rows")
 
     _log_timing("build_cost_percentage_snapshot_mode4", t0)
     return result
