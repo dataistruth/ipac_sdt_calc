@@ -352,6 +352,7 @@ _PROMOTED_EXPERIMENT_DEFAULTS = {
     "cpbt_parent_rank_first": True,
     "batch_footnote_line_ids": True,
     "footnote_shared_lineage": False,
+    "footnote_delete_breaks": True,
     "footnote_checkpoint_partitions": 4,
     "broadcast_cpbt_remaining": True,
     "hierarchy_materialize": True,
@@ -394,6 +395,7 @@ def _apply_promoted_flags(cfg):
     cfg["_output_v3_cpbt_parent_rank_first"] = defaults["cpbt_parent_rank_first"]
     cfg["_output_v3_batch_footnote_line_ids"] = defaults["batch_footnote_line_ids"]
     cfg["_output_v3_footnote_shared_lineage"] = defaults["footnote_shared_lineage"]
+    cfg["_output_v3_footnote_delete_breaks"] = defaults["footnote_delete_breaks"]
     cfg["_output_v3_footnote_checkpoint_partitions"] = defaults["footnote_checkpoint_partitions"]
     cfg["_output_v3_broadcast_cpbt_remaining"] = defaults["broadcast_cpbt_remaining"]
     cfg["_output_v3_hierarchy_materialize"] = defaults["hierarchy_materialize"]
@@ -1128,6 +1130,7 @@ def run_modes(
                             book_effective,
                             all_underlyings,
                             map_dar,
+                            checkpoint_fn=_checkpoint,
                         )
                     else:
                         footnote_input_lines = None
@@ -1355,6 +1358,14 @@ def run_modes(
                         if mode == 2
                         else None
                     )
+                    if alloc_input is not None and local_cfg.get(
+                        "_output_v3_footnote_delete_breaks", False
+                    ):
+                        # Read by the empty check, the footnote underlyings and
+                        # every footnote pass; materialize the scan once.
+                        alloc_input = _checkpoint(
+                            spark, alloc_input, f"alloc_input_m{mode}", local_cfg
+                        )
                     sm_input = (
                         build_sm_lookthrough_allocation_input(spark, local_cfg)
                         if mode == 3

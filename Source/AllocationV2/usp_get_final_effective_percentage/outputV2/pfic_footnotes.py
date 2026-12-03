@@ -621,6 +621,13 @@ def build_footnote_input_lines(
     def _match_key(col):
         return F.when(F.coalesce(col, F.lit("")) == "", F.lit("-1")).otherwise(col)
 
+    def _after_delete(df, pass_no):
+        # Each delete reads alloc_input twice (subtract of a self-join), so
+        # without a break the plan doubles per pass: 63 scans by Pass 6.
+        if checkpoint_fn is None or not cfg.get("_output_v3_footnote_delete_breaks", False):
+            return df
+        return checkpoint_fn(spark, df, f"fn_alloc_p{pass_no}_m{cfg.get('mode', 0)}", cfg)
+
     shared_pfic_input = None
     if cfg.get("_output_v3_footnote_shared_lineage", False):
         shared_pfic_input = (
@@ -779,6 +786,7 @@ def build_footnote_input_lines(
         )
         .select("I.*")
     )
+    alloc_input = _after_delete(alloc_input, 1)
     book_effective = book_effective.filter(
         ~(
             (F.coalesce(F.col("FootNoteID"), F.lit(0)) != -1)
@@ -882,6 +890,7 @@ def build_footnote_input_lines(
         )
         .select("I.*")
     )
+    alloc_input = _after_delete(alloc_input, 2)
     book_effective = book_effective.filter(
         ~(
             (F.coalesce(F.col("FootNoteID"), F.lit(0)) != -1)
@@ -953,6 +962,7 @@ def build_footnote_input_lines(
         )
         .select("I.*")
     )
+    alloc_input = _after_delete(alloc_input, 3)
     book_effective = book_effective.filter(
         ~(
             (F.coalesce(F.col("FootNoteID"), F.lit(0)) != -1)
@@ -1027,6 +1037,7 @@ def build_footnote_input_lines(
         )
         .select("I.*")
     )
+    alloc_input = _after_delete(alloc_input, 4)
     book_effective = book_effective.filter(
         ~(
             (F.coalesce(F.col("FootNoteID"), F.lit(0)) == -1)
@@ -1098,6 +1109,7 @@ def build_footnote_input_lines(
         )
         .select("I.*")
     )
+    alloc_input = _after_delete(alloc_input, 5)
     book_effective = book_effective.filter(
         ~(
             (F.coalesce(F.col("FootNoteID"), F.lit(0)) == -1)
