@@ -97,7 +97,10 @@ def _checkpoint(spark, df, name, cfg, durable=False):
     """``durable=True`` forces Delta: frames read until the final flush must
     survive executor loss, which a localCheckpoint block does not."""
     return common_checkpoint(
-        spark, df, name, cfg,
+        spark,
+        df,
+        name,
+        cfg,
         checkpoint_mode=DELTA_CHECKPOINT_MODE if durable else None,
     )
 
@@ -231,9 +234,7 @@ def run_load_allocation_input(
                     f"EntityID={cfg.get('entity_id')}"
                 )
                 return {"status": "FAIL", "reason": "run_status_fail"}
-            cfg = load_config(
-                spark, cfg, workers, parallel_activity, enabled_groups
-            )
+            cfg = load_config(spark, cfg, workers, parallel_activity, enabled_groups)
             register_shared_views(spark, cfg)
 
         with _timed(timings, "S2 hierarchy and workflows"):
@@ -310,7 +311,10 @@ def run_load_allocation_input(
             )
 
         def _finish_pfic_flowup(
-            s, local_cfg, alloc_df=allocation_input_df, pfic_raw_df=pfic_flowup_df,
+            s,
+            local_cfg,
+            alloc_df=allocation_input_df,
+            pfic_raw_df=pfic_flowup_df,
         ):
             alloc_df, flowup_df = apply_pfic_election_deletes(
                 s, local_cfg, alloc_df, pfic_raw_df, lower_tier_df

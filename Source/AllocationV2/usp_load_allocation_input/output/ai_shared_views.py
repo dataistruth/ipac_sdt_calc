@@ -168,7 +168,8 @@ def lower_tier_run_ids(spark: SparkSession, cfg: dict) -> list:
     if "_lt_run_ids" not in cfg:
         lower_tier_df = spark.table(f"_lower_tier_funds_{cfg['run_id']}")
         cfg["_lt_run_ids"] = [
-            r["RunID"] for r in lower_tier_df.select("RunID").distinct().collect()
+            r["RunID"]
+            for r in lower_tier_df.select("RunID").distinct().collect()
             if r["RunID"] is not None
         ]
     return cfg["_lt_run_ids"]

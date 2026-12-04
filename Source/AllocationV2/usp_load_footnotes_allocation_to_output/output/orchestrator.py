@@ -109,7 +109,10 @@ def _checkpoint(spark, df, name, cfg, durable=False):
     """``durable=True`` forces Delta: frames read up to the S13 writes must
     survive executor loss, which a localCheckpoint block does not."""
     return common_checkpoint(
-        spark, df, name, cfg,
+        spark,
+        df,
+        name,
+        cfg,
         checkpoint_mode=DELTA_CHECKPOINT_MODE if durable else None,
     )
 
@@ -340,9 +343,7 @@ def run_load_footnotes_allocation_to_output(
                 df_temp_book_eff,
                 df_underlyings_fn,
             )
-            df_alloc_input = _checkpoint(
-                spark, df_alloc_input, "alloc_input", cfg, durable=True
-            )
+            df_alloc_input = _checkpoint(spark, df_alloc_input, "alloc_input", cfg, durable=True)
             status["sections_completed"] = 9
 
         if df_alloc_input.isEmpty():

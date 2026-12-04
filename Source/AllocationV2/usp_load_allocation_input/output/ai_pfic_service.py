@@ -342,7 +342,10 @@ def build_pfic_allocation_input(
 
             unblocked_df = register_reclass_unblocked(spark, cfg, register_view=False)
             reclass_data = _filter_reclass_to_unblocked(
-                spark, cfg, reclass_data, unblocked_df=unblocked_df,
+                spark,
+                cfg,
+                reclass_data,
+                unblocked_df=unblocked_df,
             )
 
             # Base reclass PFIC data: unblocked footnotes with allocated PFIC lines

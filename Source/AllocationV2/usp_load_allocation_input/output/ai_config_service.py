@@ -229,7 +229,7 @@ def _batch_udf_results(
     udf_state: dict,
     entity_id: int,
     workers: int = 1,
-    activity: list = None,
+    activity: list | None = None,
     enabled_groups=None,
     extra_tasks=(),
 ) -> list:
@@ -397,7 +397,7 @@ def load_config(
     spark: SparkSession,
     cfg: dict,
     workers: int = 1,
-    activity: list = None,
+    activity: list | None = None,
     enabled_groups=None,
 ) -> dict:
     """Resolve SP-specific config on top of the Common_V2 cfg taxonomy.
@@ -611,9 +611,7 @@ def load_config(
                 if cfg.get("pcap_event_type_id") is None:
                     out["pcap_event_type_id"] = event_map.get("datafeed_pcap")
             if need_tcd_event:
-                out["_tax_capital_data_event_type_id"] = event_map.get(
-                    "k1ataxcapitaldatareceived"
-                )
+                out["_tax_capital_data_event_type_id"] = event_map.get("k1ataxcapitaldatareceived")
             return out
 
         lookups.append(("enu_event", _event_lookup))
@@ -653,7 +651,9 @@ def load_config(
                 ),
                 "flow_zero_pfics": gm_map.get("Tier up Foreign Corporations with Zero Income"),
                 "part_vii_indicator": (
-                    1 if gm_map.get("Display 1291 - no excess distribution - Part VII") == "C" else 0
+                    1
+                    if gm_map.get("Display 1291 - no excess distribution - Part VII") == "C"
+                    else 0
                 ),
                 "is_foreign_blocker_footnotes_flowup_checked": (
                     gm_map.get("Stop Non-Foreign Corp FN Flow Up at Foreign Blocker", "U") == "C"
@@ -735,7 +735,11 @@ def load_config(
                     F.col("AL.AllocationTypeID") == F.col("E.AllocationTypeID"),
                     "left",
                 )
-                .join(tax_class_df.alias("TC"), F.col("TC.TaxClassID") == F.col("E.TaxClassID"), "left")
+                .join(
+                    tax_class_df.alias("TC"),
+                    F.col("TC.TaxClassID") == F.col("E.TaxClassID"),
+                    "left",
+                )
                 .filter(F.col("E.EntityID") == entity_id)
                 .select(
                     F.col("AL.AllocationTypeName"),
@@ -807,6 +811,7 @@ def load_config(
         zip(
             [name for name, _ in lookups],
             run_parallel(lookups, workers, activity, "config_lookups", enabled_groups),
+            strict=True,
         )
     )
     udf_state = resolved.pop("udf_state")

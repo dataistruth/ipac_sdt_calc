@@ -156,7 +156,9 @@ def _build_zero_fa_only_ids(spark, cfg, reclass_unblocked_df, pfic_line_item_df)
     )
 
 
-def register_reclass_unblocked(spark: SparkSession, cfg: dict, register_view: bool = True) -> DataFrame:
+def register_reclass_unblocked(
+    spark: SparkSession, cfg: dict, register_view: bool = True
+) -> DataFrame:
     """Build #ReclassFootnoteAllocationData_UnblockedFootnote (the unblocked-PFIC
     allowlist) and register `_reclass_unblocked_{run_id}`. Idempotent — safe to call from
     phase 6 (so the Gate-1 PFIC→K-1 conversion can filter against it) and phase 7a.
@@ -239,7 +241,10 @@ def register_reclass_unblocked(spark: SparkSession, cfg: dict, register_view: bo
 
 
 def _filter_reclass_to_unblocked(
-    spark: SparkSession, cfg: dict, rfa_df: DataFrame, alias_name: str = "RFA",
+    spark: SparkSession,
+    cfg: dict,
+    rfa_df: DataFrame,
+    alias_name: str = "RFA",
     unblocked_df: DataFrame = None,
 ):
     """R2 (Round 5): restrict a ReclassFootnoteAllocationData frame to the unblocked

@@ -22,8 +22,12 @@ logger = logging.getLogger(__name__)
 
 
 def run_validations(
-    spark: SparkSession, cfg: dict, lower_tier_df: DataFrame,
-    workers: int = 1, activity: list = None, enabled_groups=None,
+    spark: SparkSession,
+    cfg: dict,
+    lower_tier_df: DataFrame,
+    workers: int = 1,
+    activity: list | None = None,
+    enabled_groups=None,
 ) -> bool:
     """Run all validation checks. Returns True if SP should continue, False if FAIL.
 
@@ -94,21 +98,29 @@ def run_validations(
     run_parallel(
         [
             # Check 5: Lower tier fund partner link warnings
-            ("lower_tier_partner_warnings",
-             lambda: _check_lower_tier_partner_warnings(spark, cfg, lower_tier_df)),
+            (
+                "lower_tier_partner_warnings",
+                lambda: _check_lower_tier_partner_warnings(spark, cfg, lower_tier_df),
+            ),
             # Check 6: Multiple partner flow-up warnings
-            ("multiple_partner_flowup",
-             lambda: _check_multiple_partner_flowup(spark, cfg, lower_tier_df)),
+            (
+                "multiple_partner_flowup",
+                lambda: _check_multiple_partner_flowup(spark, cfg, lower_tier_df),
+            ),
             # Check 7: PCAP vs Financial/Cost partner mismatch
             ("pcap_financial_mismatch", lambda: _check_pcap_financial_mismatch(spark, cfg)),
             # Check 8: Financial feed partner not in entity
-            ("financial_partner_not_in_entity",
-             lambda: _check_financial_partner_not_in_entity(spark, cfg)),
+            (
+                "financial_partner_not_in_entity",
+                lambda: _check_financial_partner_not_in_entity(spark, cfg),
+            ),
             # Check 9: Multiple upper-tier flow-up warnings
             ("multiple_upper_tier_flowup", lambda: _check_multiple_upper_tier_flowup(spark, cfg)),
             # Check 10: Entity relationship unlinked partners
-            ("entity_relationship_unlinked",
-             lambda: _check_entity_relationship_unlinked(spark, cfg)),
+            (
+                "entity_relationship_unlinked",
+                lambda: _check_entity_relationship_unlinked(spark, cfg),
+            ),
         ],
         workers,
         activity,

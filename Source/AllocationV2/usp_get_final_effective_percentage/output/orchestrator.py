@@ -102,12 +102,12 @@ from AllocationV2.usp_get_final_effective_percentage.output.config_loader import
 from AllocationV2.usp_get_final_effective_percentage.output.cost_pct_loader import (
     build_cost_percentage_by_type,
     build_entity_underlyings,
-    warn_if_entity_underlyings_empty,
     build_final_cost_percentage,
     compute_minimum_quarter,
     compute_missing_entities,
     load_transfers_adj_cost,
     validate_cost_percentage_sum,
+    warn_if_entity_underlyings_empty,
 )
 from AllocationV2.usp_get_final_effective_percentage.output.cost_percentage import (
     build_cost_percentage_snapshot_mode4,
@@ -286,7 +286,10 @@ def _checkpoint(spark, df, name, cfg, durable=False):
     """``durable=True`` forces Delta: frames read by several mode threads must
     survive executor loss, which a localCheckpoint block does not."""
     return common_checkpoint(
-        spark, df, f"fep_{name}", cfg,
+        spark,
+        df,
+        f"fep_{name}",
+        cfg,
         checkpoint_mode=DELTA_CHECKPOINT_MODE if durable else None,
     )
 
@@ -782,7 +785,11 @@ def run_modes(
             # The no-lt chain is shared by the mode 2 and mode 3 prep threads.
             shared = label == "nolt"
             all_und = _checkpoint(
-                spark, all_und, f"all_und_common_{label}", cfg, durable=shared,
+                spark,
+                all_und,
+                f"all_und_common_{label}",
+                cfg,
+                durable=shared,
             )
 
             in_lines, _, _ = build_input_lines(
@@ -795,7 +802,11 @@ def run_modes(
                 all_und,
             )
             in_lines = _checkpoint(
-                spark, in_lines, f"input_lines_{label}", cfg, durable=shared,
+                spark,
+                in_lines,
+                f"input_lines_{label}",
+                cfg,
+                durable=shared,
             )
 
             fin_amts, all_und = compute_amount_based_allocation(
@@ -1192,9 +1203,7 @@ def run_modes(
                         enabled_groups,
                     )
                 )
-                logger.info(
-                    f"[TIMING] pre_cpbt_checkpoints_m{mode}: {time.time() - _ckpt_t0:.1f}s"
-                )
+                logger.info(f"[TIMING] pre_cpbt_checkpoints_m{mode}: {time.time() - _ckpt_t0:.1f}s")
                 return boundary[f"non_dated_m{mode}"], boundary[f"dated_m{mode}"]
 
             # -- Pass A: concurrent per-mode input prep (locked 54s path) --
@@ -1489,7 +1498,9 @@ def run_modes(
                     cfg,
                     durable=True,
                 )
-                warn_if_entity_underlyings_empty(fused_entity_underlyings, tagged_entity_input_lines)
+                warn_if_entity_underlyings_empty(
+                    fused_entity_underlyings, tagged_entity_input_lines
+                )
 
                 # Fused load_transfers_adj_cost — single call replaces the
                 # former per-mode loop. load_transfers_adj_cost is now
@@ -1733,8 +1744,8 @@ def run_modes(
                 minq = dict(
                     run_phase(
                         "effective_inputs",
-                        minq_tasks
-                        + [
+                        [
+                            *minq_tasks,
                             (
                                 "minimum_quarter",
                                 _checkpoint,

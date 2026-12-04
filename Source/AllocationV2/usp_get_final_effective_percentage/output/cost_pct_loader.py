@@ -520,9 +520,7 @@ def build_cost_percentage_by_type(
         key_cols = ["DealId", "Tag", "TypeId", "TrackingKey", "_mode"]
         pool = base.select(*key_cols).dropna(subset=key_cols).withColumn("_prio", F.lit(0))
         for prio, step in enumerate(steps, start=1):
-            pool = pool.unionByName(
-                step.withColumn("_prio", F.lit(prio)), allowMissingColumns=True
-            )
+            pool = pool.unionByName(step.withColumn("_prio", F.lit(prio)), allowMissingColumns=True)
         first_prio = F.min("_prio").over(
             Window.partitionBy(
                 F.col("DealId"),
@@ -532,15 +530,11 @@ def build_cost_percentage_by_type(
                 F.col("_mode"),
             )
         )
-        null_key = (
-            F.col("DealId").isNull() | F.col("TypeId").isNull() | F.col("_mode").isNull()
-        )
+        null_key = F.col("DealId").isNull() | F.col("TypeId").isNull() | F.col("_mode").isNull()
         picked = (
-            pool.withColumn("_first_prio", first_prio)
-            .filter(
-                (F.col("_prio") > 0)
-                & (null_key | (F.col("_prio") == F.col("_first_prio")))
-            )
+            pool
+            .withColumn("_first_prio", first_prio)
+            .filter((F.col("_prio") > 0) & (null_key | (F.col("_prio") == F.col("_first_prio"))))
             .drop("_prio", "_first_prio")
         )
         return base.unionByName(picked, allowMissingColumns=True)
@@ -695,9 +689,7 @@ def build_cost_percentage_by_type(
             # Break the nested anti-dedup chain after UO+ET (4 steps); the
             # 2 AC steps then add only shallow unions.
             if step_no == 4 and checkpoint_fn is not None:
-                temp_cost_pct = checkpoint_fn(
-                    spark, temp_cost_pct, f"tcp_post_et_m{mode}", cfg
-                )
+                temp_cost_pct = checkpoint_fn(spark, temp_cost_pct, f"tcp_post_et_m{mode}", cfg)
                 logger.info("[CHECKPOINT] temp_cost_pct after UO+ET (4 steps)")
 
     # ═══════════════════════════════════════════════════════════

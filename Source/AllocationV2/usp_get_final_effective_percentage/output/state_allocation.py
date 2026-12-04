@@ -617,7 +617,10 @@ def build_state_allocation_input(
     # Durable Delta, not localCheckpoint: a lost executor would otherwise
     # raise CHECKPOINT_RDD_BLOCK_ID_NOT_FOUND with no lineage to recompute.
     updated_all_underlyings = checkpoint(
-        spark, updated_all_underlyings, "state_updated_all_und", cfg,
+        spark,
+        updated_all_underlyings,
+        "state_updated_all_und",
+        cfg,
         checkpoint_mode=DELTA_CHECKPOINT_MODE,
     )
 
