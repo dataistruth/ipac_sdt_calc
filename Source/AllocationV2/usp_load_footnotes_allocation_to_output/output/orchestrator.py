@@ -14,6 +14,7 @@ from contextlib import contextmanager
 import pyspark.sql.functions as F
 
 from Common_V2.core.checkpoint import (
+    DELTA_CHECKPOINT_MODE,
     checkpoint as common_checkpoint,
     drop_checkpoints,
 )
@@ -104,8 +105,13 @@ def _timed(timings, step):
         })
 
 
-def _checkpoint(spark, df, name, cfg):
-    return common_checkpoint(spark, df, name, cfg)
+def _checkpoint(spark, df, name, cfg, durable=False):
+    """``durable=True`` forces Delta: frames read up to the S13 writes must
+    survive executor loss, which a localCheckpoint block does not."""
+    return common_checkpoint(
+        spark, df, name, cfg,
+        checkpoint_mode=DELTA_CHECKPOINT_MODE if durable else None,
+    )
 
 
 def run_load_footnotes_allocation_to_output(
@@ -292,7 +298,9 @@ def run_load_footnotes_allocation_to_output(
                     df_temp_final_eff_pct,
                 )
                 df_temp_alloc_input = update_form_quarters(spark, cfg, df_temp_alloc_input)
-            df_temp_alloc_input = _checkpoint(spark, df_temp_alloc_input, "temp_alloc_input", cfg)
+            df_temp_alloc_input = _checkpoint(
+                spark, df_temp_alloc_input, "temp_alloc_input", cfg, durable=True
+            )
             status["sections_completed"] = 4
 
         with _timed(timings, "S5 cost"):
@@ -332,7 +340,9 @@ def run_load_footnotes_allocation_to_output(
                 df_temp_book_eff,
                 df_underlyings_fn,
             )
-            df_alloc_input = _checkpoint(spark, df_alloc_input, "alloc_input", cfg)
+            df_alloc_input = _checkpoint(
+                spark, df_alloc_input, "alloc_input", cfg, durable=True
+            )
             status["sections_completed"] = 9
 
         if df_alloc_input.isEmpty():
@@ -444,6 +454,11 @@ def run_load_footnotes_allocation_to_output(
                 df_combined = None
 
             if df_combined is not None:
+                # The INSERT and both AllocationInput MERGEs read this frame;
+                # one Delta snapshot keeps them consistent and computes it once.
+                df_combined = _checkpoint(
+                    spark, df_combined, "alloc_output_combined", cfg, durable=True
+                )
                 write_allocation_output(spark, cfg, df_combined)
                 apply_deduction(
                     spark,
@@ -463,7 +478,7 @@ def run_load_footnotes_allocation_to_output(
         spark.conf.set("spark.sql.shuffle.partitions", original_shuffle)
         status["elapsed_seconds"] = round(time.time() - started, 1)
         status["timings"] = timings
-        if isinstance(cfg, dict) and cfg.get("drop_checkpoints"):
+        if isinstance(cfg, dict) and cfg.get("drop_checkpoints", True):
             drop_checkpoints(spark, cfg)
 
     logger.info(
