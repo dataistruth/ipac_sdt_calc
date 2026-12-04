@@ -566,7 +566,7 @@ def run_load_footnotes_allocation_to_output(
         spark.conf.set("spark.sql.shuffle.partitions", original_shuffle)
         status["elapsed_seconds"] = round(time.time() - started, 1)
         status["timings"] = timings
-        if isinstance(cfg, dict) and cfg.get("drop_checkpoints", True):
+        if isinstance(cfg, dict) and cfg.get("drop_checkpoints"):
             drop_checkpoints(spark, cfg)
 
     logger.info(
